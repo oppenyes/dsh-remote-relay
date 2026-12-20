@@ -1,0 +1,10 @@
+# Local runtime configs & secrets
+.local-profiles/
+*.local.json
+config.json
+*_key
+*_key.pub
+known_hosts
+*.log
+.DS_Store
+Thumbs.db
