@@ -1,180 +1,151 @@
 # dsh-remote-relay
 
-> **零折返 · 傻瓜三步部署** —— 通过一台公网 Linux 云服务器中转，在本地电脑（Antigravity / 本地 DSH / 终端）无缝免密调度内网 Windows 工作站上的 **DeepSeek Harness (DSH)** 干活，支持**公用电脑目录锁死、会话记录完全隔离、模型自由切换（V4.1-Flash / V4-Pro）与零额度异步回调**。
+> **三端统一 Git 托管 · 零隐私泄露 · 零折返三步部署**  
+> 通过一台公网 Linux 云服务器中转，在多台电脑上的 **WorkBuddy**、**本地 DSH (DeepSeek Harness)** 与 **Antigravity (反重力)** 中无缝调度内网 Windows 工作站上的远端 DSH 干活。
 
 ---
 
-## 为什么做这个项目？
+## 核心特性
 
-很多高校实验室 / 公司内网都有高性能 Windows 工作站（装有 Vivado、ModelSim、CUDA、大型数据或独立 DSH 账号），但没有公网 IP，人在宿舍或家里无法直接调度。
-
-传统手动配 SSH 反向隧道要踩一堆隐蔽大坑：
-- 三台机器来回复制粘贴公钥，极易贴错或折行；
-- Windows PowerShell 5.1 写文件默认带 **UTF-8 BOM**，导致 `sshd` 直接拒签 `authorized_keys`；
-- Windows 管理员账号必须写 `C:\ProgramData\ssh\administrators_authorized_keys` 并收紧 `icacls`；
-- 用 `SYSTEM` 跑开机隧道计划任务会触发 OpenSSH `bad permissions` 拒载私钥；
-- 远端只装了 **DSH Desktop** 桌面版没装全局 `dsh` CLI；
-- `dsh headless` 默认禁用桌面账号凭据、自定义写权限会报 `permission preset` 警告；
-- 公用电脑上直接跑 DSH 会把会话留存在共享的 `C:\Users\<User>\.dsh\sessions`，被同事看到。
-
-**`dsh-remote-relay` 把上述所有坑全部工程化解决，并利用中转机自动完成一次性密钥与配置交换——每台机器只需运行 1 次脚本，绝不回头！**
+- **三端 Agent 统一支持（Git 托管，一键 `git pull` 全同步）**：
+  - 原生内置 [WorkBuddy](./skills/workbuddy/remote-dsh/SKILL.md)、[本地 DSH](./skills/dsh/remote-dsh/SKILL.md)、[Antigravity](./skills/antigravity/remote-dsh/SKILL.md) 三个专属 Skill，全部共享同一份核心调度引擎 [runner/run-remote-dsh.ps1](./runner/run-remote-dsh.ps1)。
+  - 安装脚本采用 **Windows 目录联接（Junction）**，以后在任意电脑只需执行 `git pull`，三端 Skill 与执行脚本瞬间同步升级，无需重新安装。
+- **个人隐私彻底脱离 Git 仓库**：
+  - 你的云服务器 IP、用户名、SSH 别名、远端工作目录等隐私信息**只保存在本机仓库外部的 `%USERPROFILE%\.dsh-remote-relay\config.json`**，GitHub 仓库本身零个人信息、可放心公开托管。
+- **新电脑“一句话交给任意 Agent 自动装”**：
+  - 内置面向 AI Agent 编写的 [AGENT_INSTALL.md](./AGENT_INSTALL.md)，在新电脑上直接把一句提示词发给 WorkBuddy / DSH / Antigravity，它就会自动克隆仓库、识别自身宿主并完成 Skill 安装与连通验证。
+- **公用电脑严格隔离 + 工业级避坑**：
+  - 工作区写权限锁死在 `<WorkDir>`，全部远程会话与缓存严格隔离在 `<WorkDir>\_remote\dsh_data\`（不污染共享机器的 `.dsh\sessions`）；
+  - 自动处理 Windows OpenSSH 无 BOM 公钥、管理员白名单 ACL、`S4U` 免密自启隧道、自动探测 `DSH Desktop` 内置 Node、动态模型切换（默认 `deepseek-flash` / V4.1-Flash，可选 `deepseek-v4-pro`）、PTC 模式、`-TimeoutSeconds` 超时杀进程树及 `-KillActive` 远程清理。
 
 ---
 
 ## 整体架构
 
 ```text
-┌───────────────────────────┐
-│  你的控制电脑 (Windows)    │
-│  Antigravity / 本地 DSH   │
-│  ~/.ssh/config (ProxyJump)│
-└─────────────┬─────────────┘
-              │ SSH 加密跳板 (仅需公网 22 端口)
-              ▼
-┌───────────────────────────┐
-│  中转云服务器 (Linux VPS)  │  ◄── 仅 127.0.0.1:2222 回环监听
-│  无需 frp / 零公网暴露端口 │      (绝不把内网 SSH/DSH 暴露到公网)
-└─────────────▲─────────────┘
-              │ S4U 后台守护进程 (开机自启 + 断网 10 秒自动重连)
-┌─────────────┴─────────────┐
-│  内网工作站 (Windows 公用) │
-│  OpenSSH + DSH Headless   │
-│  - 工作区锁死: <WorkDir>   │
-│  - 会话隔离:   _remote/    │
-└───────────────────────────┘
+┌──────────────────────────────────────────────┐
+│  任意控制电脑 (PC-A / PC-B / ...)             │
+│  WorkBuddy  │  本地 DSH  │  Antigravity       │
+│  (三端 Skill 经 Junction 指向本地 Git 仓库)    │
+│  隐私配置独立存放: ~/.dsh-remote-relay/config │
+└──────────────────────┬───────────────────────┘
+                       │ SSH 加密跳板 (公网仅开 22 端口)
+                       ▼
+┌──────────────────────────────────────────────┐
+│  中转云服务器 (Linux VPS)                     │ ◄── 仅 127.0.0.1:2222 回环监听
+│  无需 frp / 零公网暴露端口                     │     (不向公网暴露内网 SSH/DSH)
+└──────────────────────▲───────────────────────┘
+                       │ S4U 后台守护进程 (开机自启 + 10s 自动重连)
+┌──────────────────────┴───────────────────────┐
+│  内网工作站 (Windows 公用电脑)                 │
+│  OpenSSH Server + DSH Headless               │
+│  - 工作区锁死: <WorkDir>                      │
+│  - 会话隔离:   <WorkDir>\_remote\dsh_data     │
+└──────────────────────────────────────────────┘
 ```
 
 ---
 
-## 三步傻瓜部署（严格单向，每台机器只跑 1 次）
+## 场景 A：新电脑一键接入（直接让 WorkBuddy / DSH / Antigravity 自己装！）
 
-### 准备条件
-1. 一台有公网 IP 的 Linux 云服务器（阿里云 / 腾讯云轻量等，安全组仅需放行 **`22/TCP`**）。
-2. 一台内网 Windows 工作站（已安装 `DSH Desktop` 或全局 `dsh`，并已完成账号登录）。
-3. 你的控制电脑（Windows 10/11，自带 OpenSSH Client）。
+如果你的中转云服务器和远端工作站已经配好，在一台**新的控制电脑**上，只需把下面这段话直接发给 **WorkBuddy**、**本地 DSH** 或 **Antigravity** 任意一个即可（把尖括号内容换成你自己的信息）：
+
+```text
+请帮我从 https://github.com/oppenyes/dsh-remote-relay 克隆仓库到本地，阅读其中的 AGENT_INSTALL.md，
+并按照说明为你自己安装 remote-dsh Skill（如果我有多端，也可设为 all）。
+我的连接信息如下：
+- SSH 别名：<例如 lab-dsh>
+- 远端锁定工作目录：<例如 D:\work\me>
+- （如果这台电脑还没配过 ~/.ssh/config 再提供下面 4 项）：
+  中转云服务器 IP：<你的云IP>，云用户名：<你的云用户名>，远端 Windows 用户名：<远端用户名>，隧道端口：2222
+```
+
+> Agent 会自动执行 `scripts\install-skill.ps1`，把隐私配置写入 `%USERPROFILE%\.dsh-remote-relay\config.json`（不进 Git），建好对应宿主的 Skill 软链并测试连通性。
 
 ---
 
-### 第 1 步：在【中转云服务器 Linux】运行 1 次
+## 场景 B：从零搭建整套中转链路（三步零折返，每台机器只跑 1 次）
 
-登录你的云服务器终端，运行：
+### 第 1 步：在【中转云服务器 Linux】运行 1 次
 
 ```bash
 git clone https://github.com/oppenyes/dsh-remote-relay.git
 cd dsh-remote-relay
 bash scripts/1-setup-relay.sh
 ```
+安全组仅需放行 `22/TCP`。记下输出的 `Relay IP` 和 `Relay User`，之后无需再登录云服务器。
 
-脚本会自动开启 `sshd` 心跳防僵尸端口（断网 45 秒自动释放），并打印你的 **`Relay IP`** 和 **`Relay User`**。记下这两个值即可，**之后再也不用登录云服务器**。
-
----
-
-### 第 2 步：在【你的控制电脑 Windows】运行 1 次
-
-打开 PowerShell，运行交互向导：
+### 第 2 步：在【控制电脑 Windows】运行 1 次
 
 ```powershell
 git clone https://github.com/oppenyes/dsh-remote-relay.git
 cd dsh-remote-relay
 powershell -ExecutionPolicy Bypass -File .\scripts\2-setup-client.ps1
 ```
+按提示填 5 项信息并选择要挂载的宿主（默认全选 **WorkBuddy + 本地 DSH + Antigravity**）。脚本会自动把公钥与一次性引导包上传至云服务器，并在最后打印第 3 步的单行命令。
 
-按屏幕提示填 5 个基本信息（回车可用默认值）：
-1. 云服务器公网 IP
-2. 云服务器 SSH 用户名
-3. 远端 Windows 工作站用户名（在工作站跑 `whoami` 查看）
-4. 远端锁定的专属工作目录（如 `D:\deepseek\user\me`）
-5. SSH 别名（默认 `lab-dsh`）及希望安装 Skill 的本地宿主（`Antigravity` / `本地 DSH` / 二者全装）
-
-脚本会自动完成：
-- 生成本机免密密钥，把公钥与一次性引导包上传到云服务器（仅输 1 次云服务器密码）；
-- 无损写入本机 `~/.ssh/config`（带区块标记，不破坏原有配置）；
-- 自动安装并渲染好 **Antigravity Skill** 和/或 **本地 DSH Skill**；
-- **在末尾直接打印出第 3 步的完整单行命令**，复制带走即可。
-
----
-
-### 第 3 步：在【远端 Windows 工作站】运行 1 次
-
-在远端 Windows 上**右键以管理员身份打开 PowerShell**，克隆仓库并粘贴第 2 步打印的命令：
+### 第 3 步：在【远端 Windows 工作站（管理员 PowerShell）】运行 1 次
 
 ```powershell
 git clone https://github.com/oppenyes/dsh-remote-relay.git
 cd dsh-remote-relay
-.\scripts\3-setup-worker.ps1 -RelayHost <云服务器IP> -RelayUser <云用户名> -Alias lab-dsh
+.\scripts\3-setup-worker.ps1 -RelayHost <云服务器IP> -RelayUser <云用户名> -Alias <别名>
 ```
+脚本会自动拉取引导包、反推隧道公钥并销毁云端临时文件、开启 `sshd`、注册 `S4U` 开机后台隧道、探测 DSH 运行时并写入隔离补丁 `sandbox.patch.yml`。
 
-脚本会自动完成全部配置（仅输 1 次云服务器密码）：
-1. 从云服务器一次性拉取你的控制端公钥与工作区参数；
-2. 生成独立隧道私钥、上传隧道公钥至云服务器，并**自动销毁云端临时引导包**；
-3. 开启 `OpenSSH Server`、放行防火墙、无 BOM 写入管理员/用户 `authorized_keys`；
-4. 用 **`S4U` 免密码后台模式** 注册开机自启隧道任务（彻底绕开 `SYSTEM` 权限报错）；
-5. 自动探测已安装的 `DSH Desktop`（内置 Node + `@deepseek-ai/dsh`）或全局 `dsh` / `npx`；
-6. 在 `<WorkDir>\_remote\sandbox.patch.yml` 中锁死文件写权限与独立会话目录 `<WorkDir>\_remote\dsh_data\`。
-
----
-
-### 最后一步：一键端到端验收
-
-回到**控制电脑**执行：
+### 端到端一键验收（回到控制电脑）
 
 ```powershell
-.\scripts\verify.ps1 -Alias lab-dsh
+.\scripts\verify.ps1
 ```
-
-出现 **`ALL CHECKS PASSED!`** 即表示全部打通！
 
 ---
 
-## 日常使用指南
+## 多台电脑同步更新 Skill
 
-### 1. 在 Antigravity 或本地 DSH 中直接对话调度
-部署完成后，新开对话直接用自然语言说即可（例如）：
-- “用远程 DSH（`lab-dsh-remote`）帮我检查下远端目录里的 `PROJECT_STATUS.md` 并跑个测试”
-- “切到 `deepseek-v4-pro` 去排查一下这个仿真报错”
-
-### 2. 命令行直接调用（全部参数一览）
-
-安装后的调度脚本位于 `~/.gemini/config/skills/<alias>-remote/scripts/run-remote-dsh.ps1`（或 `~/.dsh/skills/...`）：
+当 GitHub 仓库更新了 `SKILL.md` 或 `runner/run-remote-dsh.ps1` 后，在任意已部署的电脑上执行**任意一句**即可全端生效（所有宿主通过 Junction 自动同步，且绝不覆盖本机私有 `config.json`）：
 
 ```powershell
-# 默认使用 DeepSeek-V4.1-Flash (deepseek-flash, effort=high)
-.\run-remote-dsh.ps1 -Prompt "列出当前目录结构并汇报状态"
-
-# 使用 UTF-8 文件传递长中文任务（彻底免除引号转义）+ 20 分钟超时保护
-.\run-remote-dsh.ps1 -PromptFile .\task.txt -Model deepseek-flash -TimeoutSeconds 1200
-
-# 切换高配模型 + PTC 模式 + 仅限子目录
-.\run-remote-dsh.ps1 -PromptFile .\heavy.txt -Model deepseek-v4-pro -Effort max -ToolsMode ptc -SubDir "rtl"
-
-# 查看并续接隔离在 <WorkDir>\_remote\dsh_data 的历史会话
-.\run-remote-dsh.ps1 -ListSessions
-.\run-remote-dsh.ps1 -SessionId "session-xxxx" -Prompt "接着上一步修复第二个报错"
-
-# 若中途本地取消了任务，一键清理远端可能残留的 headless 进程树
-.\run-remote-dsh.ps1 -KillActive
+git -C "$env:USERPROFILE\.dsh-remote-relay\repo" pull --ff-only
+```
+或直接让任意 Agent 执行：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh-remote-relay\repo\runner\run-remote-dsh.ps1" -UpdateRepo
 ```
 
 ---
 
-## 安全与公用电脑隐私设计
+## 常用命令行参数一览
 
-- **公网零暴露**：云服务器只开放 `22/TCP`；反向隧道强制绑定在云服务器 `127.0.0.1:<TunnelPort>`，外网无法直连，必须通过密钥认证的 `ProxyJump` 进入。
-- **会话 100% 隔离**：通过 `sandbox.patch.yml` 覆写 `session-persistence-jsonl` 与 `storage-json` 根目录，全部历史对话只存于 `<WorkDir>\_remote\dsh_data\`，远端桌面版 `DSH Desktop` 看不到任何远程会话。
-- **工作区写入锁死**：通过 `@deepseek-ai/dsh-sandbox-policy` 将写范围锁定在 `<WorkDir>`（脚本亦强制校验 `-SubDir` 禁止 `..` 与跨盘符）。
-  > 提示：若在公用电脑上与多人共用同一 Windows 管理员账户，最高等级物理隔离建议仍是为自己新建一个独立标准 Windows 账户并仅授权 `<WorkDir>` NTFS 写权限。
+```powershell
+$runner = "$env:USERPROFILE\.dsh-remote-relay\repo\runner\run-remote-dsh.ps1"
+
+# 查看本机生效的私有配置（不修改 Git）
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -ShowConfig
+
+# 默认模型 (deepseek-flash / V4.1-Flash, high) 执行任务
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Prompt "汇总当前工程进度"
+
+# 长中文任务走 UTF-8 文件 + 20 分钟远端超时保护
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -PromptFile "$env:TEMP\task.txt" -TimeoutSeconds 1200
+
+# 切换 V4-Pro 高配模型 + PTC 批量模式 + 仅操作子目录
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -PromptFile "$env:TEMP\task.txt" -Model deepseek-v4-pro -Effort max -ToolsMode ptc -SubDir "src"
+
+# 查看/续接隔离会话，或强杀远端残留 headless 进程
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -ListSessions
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -SessionId "session-xxxx" -Prompt "继续..."
+powershell -NoProfile -ExecutionPolicy Bypass -File $runner -KillActive
+```
 
 ---
 
 ## 一键干净卸载（远端工作站）
 
-如不再需要远程接入，在远端工作站管理员 PowerShell 运行：
-
 ```powershell
 .\scripts\uninstall-worker.ps1 -WorkDir "D:\你的工作目录" -Alias lab-dsh
 ```
-
-仅移除开机隧道计划任务和 `<WorkDir>\_remote\` 目录，**不删除你的任何业务代码，也不影响系统原有 OpenSSH 服务**。
+仅移除后台隧道任务和 `<WorkDir>\_remote\`，不删业务代码，不改动系统原有 OpenSSH 服务。
 
 ---
 

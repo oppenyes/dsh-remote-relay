@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
     Step 2 (Control PC - Windows):
-    One-shot client setup. Collects minimal parameters, generates SSH key (if needed),
-    pushes client pubkey + one-time bootstrap bundle to the Cloud Relay (zero manual copy-paste),
-    updates ~/.ssh/config idempotently, installs local Antigravity and/or DSH skills,
+    One-shot client setup for a brand-new Relay + Worker pair.
+    Collects minimal parameters, generates SSH key (if needed), pushes client pubkey +
+    one-time bootstrap bundle to the Cloud Relay (zero manual copy-paste),
+    updates ~/.ssh/config idempotently, installs Git-linked Skills for WorkBuddy / DSH / Antigravity,
     and prints the exact Step 3 command to run on the remote Windows worker.
 #>
 [CmdletBinding()]
@@ -19,14 +20,14 @@ param(
     [string]$DefaultModel = "deepseek-flash",
     [ValidateSet("low", "medium", "high", "max")]
     [string]$DefaultEffort = "high",
-    [ValidateSet("both", "antigravity", "dsh", "none")]
+    [ValidateSet("all", "antigravity", "dsh", "workbuddy", "none")]
     [string]$InstallSkill = ""
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-$RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$RepoRoot  = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Read-Default([string]$PromptText, [string]$DefaultVal = "", [bool]$Required = $false) {
@@ -64,27 +65,26 @@ if ($Alias -notmatch "^[A-Za-z0-9._-]+$") {
 
 if (-not $InstallSkill) {
     Write-Host ""
-    Write-Host "6) Install local AI Agent Skill for:" -ForegroundColor White
-    Write-Host "   [1] Both Antigravity & Local DSH (Recommended)"
+    Write-Host "6) Link Git-managed 'remote-dsh' Skill for:" -ForegroundColor White
+    Write-Host "   [1] All (WorkBuddy + Local DSH + Antigravity) [Recommended]"
     Write-Host "   [2] Antigravity only (~/.gemini/config/skills)"
     Write-Host "   [3] Local DSH only (~/.dsh/skills)"
-    Write-Host "   [4] CLI script only (skip skill installation)"
-    $choice = Read-Default "Select 1/2/3/4" "1" $true
+    Write-Host "   [4] WorkBuddy only (~/.workbuddy/skills)"
+    Write-Host "   [5] Skip Skill linking (SSH + runner config only)"
+    $choice = Read-Default "Select 1/2/3/4/5" "1" $true
     $InstallSkill = switch ($choice) {
-        "1" { "both" }
+        "1" { "all" }
         "2" { "antigravity" }
         "3" { "dsh" }
+        "4" { "workbuddy" }
         default { "none" }
     }
 }
 
-$RelayAlias = "dsh-relay-$Alias"
-$SkillName  = "$Alias-remote"
-
 # 1. Ensure local SSH keypair exists
 Write-Host ""
-Write-Host "[1/4] Checking local SSH key..." -ForegroundColor Green
-$SshDir = Join-Path $env:USERPROFILE ".ssh"
+Write-Host "[1/3] Checking local SSH key..." -ForegroundColor Green
+$SshDir  = Join-Path $env:USERPROFILE ".ssh"
 $KeyPath = Join-Path $SshDir "id_ed25519"
 $PubPath = "$KeyPath.pub"
 New-Item -ItemType Directory -Force -Path $SshDir | Out-Null
@@ -100,7 +100,7 @@ $ClientPubKey = (Get-Content -Path $PubPath -Raw -Encoding Ascii).Trim()
 Write-Host "      OK: using $PubPath"
 
 # 2. Push client pubkey + one-time bootstrap bundle to Cloud Relay in ONE SSH call
-Write-Host "[2/4] Pushing public key & one-time bootstrap bundle to Cloud Relay ($RelayUser@$RelayHost)..." -ForegroundColor Green
+Write-Host "[2/3] Pushing public key & one-time bootstrap bundle to Cloud Relay ($RelayUser@$RelayHost)..." -ForegroundColor Green
 Write-Host "      (If not yet passwordless on Relay, enter your Cloud Relay password ONCE below.)" -ForegroundColor Yellow
 
 $bootstrapObj = [ordered]@{
@@ -121,106 +121,47 @@ $bootstrapJson = $bootstrapObj | ConvertTo-Json -Depth 4
 $bootstrapB64  = [Convert]::ToBase64String($Utf8NoBom.GetBytes($bootstrapJson))
 $pubKeyB64     = [Convert]::ToBase64String($Utf8NoBom.GetBytes($ClientPubKey))
 
-$remoteBash = @"
+$remoteBash = @'
 set -euo pipefail
-mkdir -p "\$HOME/.ssh" "\$HOME/.dsh-relay-bootstrap"
-chmod 700 "\$HOME/.ssh" "\$HOME/.dsh-relay-bootstrap"
-touch "\$HOME/.ssh/authorized_keys"
-chmod 600 "\$HOME/.ssh/authorized_keys"
-PUB="\$(printf '%s' '$pubKeyB64' | base64 -d)"
-grep -qxF "\$PUB" "\$HOME/.ssh/authorized_keys" || printf '%s\n' "\$PUB" >> "\$HOME/.ssh/authorized_keys"
-printf '%s' '$bootstrapB64' | base64 -d > "\$HOME/.dsh-relay-bootstrap/${Alias}.json"
-chmod 600 "\$HOME/.dsh-relay-bootstrap/${Alias}.json"
+mkdir -p "$HOME/.ssh" "$HOME/.dsh-relay-bootstrap"
+chmod 700 "$HOME/.ssh" "$HOME/.dsh-relay-bootstrap"
+touch "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+PUB="$(printf '%s' '__PUB_B64__' | base64 -d)"
+grep -qxF "$PUB" "$HOME/.ssh/authorized_keys" || printf '%s\n' "$PUB" >> "$HOME/.ssh/authorized_keys"
+printf '%s' '__BOOT_B64__' | base64 -d > "$HOME/.dsh-relay-bootstrap/__ALIAS__.json"
+chmod 600 "$HOME/.dsh-relay-bootstrap/__ALIAS__.json"
 echo "RELAY_BOOTSTRAP_STORED_OK"
-"@
-$remoteBashB64 = [Convert]::ToBase64String($Utf8NoBom.GetBytes($remoteBash -replace "`r`n", "`n"))
+'@
+$remoteBash = $remoteBash.Replace('__PUB_B64__', $pubKeyB64).Replace('__BOOT_B64__', $bootstrapB64).Replace('__ALIAS__', $Alias) -replace "`r`n", "`n"
+$remoteBashB64 = [Convert]::ToBase64String($Utf8NoBom.GetBytes($remoteBash))
 
 & ssh.exe -p $RelayPort -o StrictHostKeyChecking=accept-new "$RelayUser@$RelayHost" "printf '%s' '$remoteBashB64' | base64 -d | bash"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to connect to Cloud Relay $RelayUser@$RelayHost. Verify IP, username, port $RelayPort, and firewall."
 }
 
-# 3. Idempotently update ~/.ssh/config
-Write-Host "[3/4] Updating $SshDir\config (non-destructive managed block)..." -ForegroundColor Green
-$SshConfigPath = Join-Path $SshDir "config"
-$beginMarker = "# >>> dsh-remote-relay:$Alias >>>"
-$endMarker   = "# <<< dsh-remote-relay:$Alias <<<"
-$block = @"
-$beginMarker
-Host $RelayAlias
-    HostName $RelayHost
-    Port $RelayPort
-    User $RelayUser
-    ServerAliveInterval 30
-    ServerAliveCountMax 10
-
-Host $Alias
-    HostName 127.0.0.1
-    Port $TunnelPort
-    User $WorkerUser
-    ProxyJump $RelayAlias
-    ServerAliveInterval 30
-    ServerAliveCountMax 10
-$endMarker
-"@
-
-$existing = if (Test-Path $SshConfigPath) { Get-Content -Path $SshConfigPath -Raw -Encoding UTF8 } else { "" }
-$pattern = "(?s)" + [regex]::Escape($beginMarker) + ".*?" + [regex]::Escape($endMarker)
-if ($existing -match $pattern) {
-    $updated = [regex]::Replace($existing, $pattern, $block)
+# 3. Delegate ~/.ssh/config, private config.json, and host skill junctions to install-skill.ps1
+Write-Host "[3/3] Configuring ~/.ssh/config, private config, and Skill junctions..." -ForegroundColor Green
+$installScript = Join-Path $RepoRoot "scripts\install-skill.ps1"
+if ($InstallSkill -eq "none") {
+    # Still write ~/.ssh/config and ~/.dsh-remote-relay/config.json by linking only repo
+    $GlobalCfgDir = Join-Path $env:USERPROFILE ".dsh-remote-relay"
+    New-Item -ItemType Directory -Force -Path $GlobalCfgDir | Out-Null
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript `
+        -HostAgent antigravity -SshAlias $Alias -WorkDir $WorkDir `
+        -RelayHost $RelayHost -RelayUser $RelayUser -RelayPort $RelayPort `
+        -WorkerUser $WorkerUser -TunnelPort $TunnelPort `
+        -DefaultModel $DefaultModel -DefaultEffort $DefaultEffort | Out-Null
+    cmd.exe /c "rmdir `"$env:USERPROFILE\.gemini\config\skills\remote-dsh`"" 2>$null | Out-Null
+    Write-Host "      OK: SSH config & private config.json written (skill linking skipped)."
 } else {
-    $sep = if ($existing -and -not $existing.EndsWith("`n")) { "`n`n" } elseif ($existing) { "`n" } else { "" }
-    $updated = $existing + $sep + $block + "`n"
-}
-[System.IO.File]::WriteAllText($SshConfigPath, $updated, $Utf8NoBom)
-Write-Host "      OK: SSH aliases '$RelayAlias' and '$Alias' written."
-
-# 4. Install local runner config + selected AI Agent Skills
-Write-Host "[4/4] Installing local runner & selected Skills ($InstallSkill)..." -ForegroundColor Green
-
-$localCfgObj = [ordered]@{
-    sshAlias      = $Alias
-    relayAlias    = $RelayAlias
-    relayHost     = $RelayHost
-    relayUser     = $RelayUser
-    relayPort     = $RelayPort
-    tunnelPort    = $TunnelPort
-    workerUser    = $WorkerUser
-    workDir       = $WorkDir
-    defaultModel  = $DefaultModel
-    defaultEffort = $DefaultEffort
-}
-$localCfgJson = $localCfgObj | ConvertTo-Json -Depth 4
-
-# Always store a local profile copy in repo/local-profiles for verify.ps1
-$profilesDir = Join-Path $RepoRoot ".local-profiles"
-New-Item -ItemType Directory -Force -Path $profilesDir | Out-Null
-[System.IO.File]::WriteAllText((Join-Path $profilesDir "$Alias.local.json"), $localCfgJson, $Utf8NoBom)
-
-function Install-SkillBundle([string]$BaseSkillRoot, [string]$TemplateFile) {
-    $destDir    = Join-Path $BaseSkillRoot $SkillName
-    $scriptsDir = Join-Path $destDir "scripts"
-    New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
-
-    Copy-Item (Join-Path $RepoRoot "templates\run-remote-dsh.ps1") (Join-Path $scriptsDir "run-remote-dsh.ps1") -Force
-    [System.IO.File]::WriteAllText((Join-Path $destDir "config.json"), $localCfgJson, $Utf8NoBom)
-
-    $tpl = Get-Content -Path (Join-Path $RepoRoot "templates\$TemplateFile") -Raw -Encoding UTF8
-    $rendered = $tpl.Replace("{{SKILL_NAME}}", $SkillName)
-    $rendered = $rendered.Replace("{{SSH_ALIAS}}", $Alias)
-    $rendered = $rendered.Replace("{{WORK_DIR}}", $WorkDir)
-    $rendered = $rendered.Replace("{{DEFAULT_MODEL}}", $DefaultModel)
-    $rendered = $rendered.Replace("{{DEFAULT_EFFORT}}", $DefaultEffort)
-    $rendered = $rendered.Replace("{{SKILL_DIR}}", $destDir)
-    [System.IO.File]::WriteAllText((Join-Path $destDir "SKILL.md"), $rendered, $Utf8NoBom)
-    Write-Host "      Installed Skill: $destDir"
-}
-
-if ($InstallSkill -eq "both" -or $InstallSkill -eq "antigravity") {
-    Install-SkillBundle (Join-Path $env:USERPROFILE ".gemini\config\skills") "SKILL.antigravity.md"
-}
-if ($InstallSkill -eq "both" -or $InstallSkill -eq "dsh") {
-    Install-SkillBundle (Join-Path $env:USERPROFILE ".dsh\skills") "SKILL.dsh.md"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript `
+        -HostAgent $InstallSkill -SshAlias $Alias -WorkDir $WorkDir `
+        -RelayHost $RelayHost -RelayUser $RelayUser -RelayPort $RelayPort `
+        -WorkerUser $WorkerUser -TunnelPort $TunnelPort `
+        -DefaultModel $DefaultModel -DefaultEffort $DefaultEffort
+    if ($LASTEXITCODE -ne 0) { throw "install-skill.ps1 failed." }
 }
 
 $portArg = if ($RelayPort -ne 22) { " -RelayPort $RelayPort" } else { "" }
@@ -232,9 +173,6 @@ Write-Host "============================================================" -Foreg
 Write-Host ""
 Write-Host "  .\scripts\3-setup-worker.ps1 -RelayHost $RelayHost -RelayUser $RelayUser -Alias $Alias$portArg" -ForegroundColor Yellow
 Write-Host ""
-Write-Host "  (Worker setup will automatically pull your pubkey & workspace settings" -ForegroundColor Gray
-Write-Host "   from the Cloud Relay, upload its tunnel key, and delete the temp file.)" -ForegroundColor Gray
-Write-Host ""
-Write-Host "  After Step 3 finishes on the worker, run here to verify everything:" -ForegroundColor Cyan
-Write-Host "  .\scripts\verify.ps1 -Alias $Alias" -ForegroundColor White
+Write-Host "  After Step 3 finishes on the worker, run here to verify:" -ForegroundColor Cyan
+Write-Host "  .\scripts\verify.ps1" -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor Cyan
